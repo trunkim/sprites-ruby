@@ -232,4 +232,64 @@ RSpec.describe "Ruby 4 real HTTP transport integration" do
     release << true if release
     server&.close
   end
+
+  it "enforces per-request open_timeout on new HTTPTransport connections against a silent TLS listener" do
+    server = TCPServer.new("127.0.0.1", 0)
+    port = server.local_address.ip_port
+    accepted = []
+    acceptor = Thread.new do
+      loop do
+        accepted << server.accept
+      end
+    rescue IOError, Errno::EBADF
+      nil
+    end
+    acceptor.report_on_exception = false
+
+    transport = Sprites::HTTPTransport.new(base_url: "https://127.0.0.1:#{port}", timeout: 30)
+    uri = URI("https://127.0.0.1:#{port}/v1/sprites")
+    started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+
+    expect {
+      transport.request(uri, Net::HTTP::Get.new(uri), read_timeout: 0.15, open_timeout: 0.15)
+    }.to raise_error(Net::OpenTimeout)
+    elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
+
+    expect(elapsed).to be < 1.0
+  ensure
+    transport&.close
+    server&.close
+    acceptor&.join(1)
+    accepted&.each { |sock| sock.close unless sock.closed? }
+  end
+
+  it "enforces WebSocketConnection timeouts against silent loopback TLS and upgrade servers" do
+    server = TCPServer.new("127.0.0.1", 0)
+    port = server.local_address.ip_port
+    accepted = []
+    acceptor = Thread.new do
+      loop do
+        accepted << server.accept
+      end
+    rescue IOError, Errno::EBADF
+      nil
+    end
+    acceptor.report_on_exception = false
+
+    wss_conn = Sprites::WebSocketConnection.new("wss://127.0.0.1:#{port}/v1/sprites/demo/exec", timeout: 0.15)
+    wss_started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    expect { wss_conn.connect! }.to raise_error(Net::OpenTimeout)
+    expect(Process.clock_gettime(Process::CLOCK_MONOTONIC) - wss_started).to be < 1.0
+
+    ws_conn = Sprites::WebSocketConnection.new("ws://127.0.0.1:#{port}/v1/sprites/demo/exec", timeout: 0.15)
+    ws_started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    expect { ws_conn.connect! }.to raise_error(Net::ReadTimeout)
+    expect(Process.clock_gettime(Process::CLOCK_MONOTONIC) - ws_started).to be < 1.0
+  ensure
+    wss_conn&.close
+    ws_conn&.close
+    server&.close
+    acceptor&.join(1)
+    accepted&.each { |sock| sock.close unless sock.closed? }
+  end
 end

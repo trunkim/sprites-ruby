@@ -79,11 +79,11 @@ module Sprites
     # 创建或续期 hold；expire 最长 1 小时。
     # @return [SpriteTask]
     def hold(name:, expire: "1h")
-      client.upsert_task(name, name: name, expire: expire)
+      client.upsert_task(self.name, name: name, expire: expire)
     end
 
     def release(name:)
-      client.delete_task(name, name: name)
+      client.delete_task(self.name, name: name)
     end
 
     # 升级此 sprite 到最新版本
@@ -132,7 +132,8 @@ module Sprites
 
       pool = @client.get_or_create_pool(@name)
       begin
-        conn = pool.dial
+        dial_timeout = @client.respond_to?(:control_init_timeout) ? @client.control_init_timeout : nil
+        conn = dial_timeout ? pool.dial(timeout: dial_timeout) : pool.dial
         @supports_control = true
         Sprites.dbg("sprites: control supported", sprite: @name)
         pool.offer_idle(conn)

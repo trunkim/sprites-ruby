@@ -50,6 +50,12 @@ module Sprites
     attr_reader :control_drain_target
     # @return [Integer] HTTP keep-alive 连接池上限
     attr_reader :max_http_connections
+    # @return [Float] 控制连接初始化超时（秒）
+    attr_reader :control_init_timeout
+
+    def timeout
+      @http_timeout
+    end
 
     # @param token [String] Sprite API 认证 token
     # @param base_url [String] API 基础 URL（默认 https://api.sprites.dev）
@@ -68,7 +74,7 @@ module Sprites
       @token = token
       @base_url = base_url.chomp("/")
       @http_timeout = Float(timeout)
-      @control_init_timeout = control_init_timeout
+      @control_init_timeout = Float(control_init_timeout)
       @disable_control = disable_control
       @max_http_connections = Integer(max_http_connections)
       @max_control_connections = Integer(max_control_connections)
@@ -77,6 +83,9 @@ module Sprites
       raise ArgumentError, "max_http_connections must be >= 1" if @max_http_connections < 1
       raise ArgumentError, "max_control_connections must be >= 1" if @max_control_connections < 1
       raise ArgumentError, "timeout must be > 0" unless @http_timeout.positive? && @http_timeout.finite?
+      unless @control_init_timeout.positive? && @control_init_timeout.finite?
+        raise ArgumentError, "control_init_timeout must be > 0"
+      end
       raise ArgumentError, "control_drain_target must be >= 0" if @control_drain_target.negative?
       if @control_drain_threshold < @control_drain_target
         raise ArgumentError, "control_drain_threshold must be >= control_drain_target"
@@ -300,6 +309,8 @@ module Sprites
       http.use_ssl = uri.scheme == "https"
       http.open_timeout = 30
       http.read_timeout = 30
+      http.write_timeout = 30 if http.respond_to?(:write_timeout=)
+      http.max_retries = 0 if http.respond_to?(:max_retries=)
       resp = http.request(req)
 
       unless [200, 201].include?(resp.code.to_i)
@@ -439,12 +450,14 @@ module Sprites
       stream_request(uri, req)
     end
 
-    def stream_request(uri, req)
+    def stream_request(uri, req, read_timeout: 300, open_timeout: @http_timeout, write_timeout: @http_timeout)
       apply_authenticated_headers!(req)
       response = HTTPStreamResponse.new(
         uri: uri,
         request: req,
-        timeout: 300,
+        timeout: read_timeout,
+        open_timeout: open_timeout,
+        write_timeout: write_timeout,
         on_release: -> { untrack_connection(response) }
       )
       track_connection(response)

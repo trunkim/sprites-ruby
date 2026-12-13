@@ -18,8 +18,8 @@ module Sprites
       @max_connections = Integer(max_connections)
       raise ArgumentError, "max_connections must be >= 1" if @max_connections < 1
 
-      @timeout = timeout
-      @connection_factory = connection_factory || method(:build_connection)
+      @timeout = validate_positive_timeout!(timeout, "timeout")
+      @connection_factory = connection_factory
       @mutex = Mutex.new
       @available = []
       @connections = {}.compare_by_identity
@@ -31,7 +31,10 @@ module Sprites
 
     def request(uri, request, read_timeout: nil, open_timeout: nil, write_timeout: nil)
       validate_origin!(uri)
-      connection = checkout
+      read_timeout = validate_optional_timeout!(read_timeout, "read_timeout")
+      open_timeout = validate_optional_timeout!(open_timeout, "open_timeout")
+      write_timeout = validate_optional_timeout!(write_timeout, "write_timeout")
+      connection = checkout(open_timeout: open_timeout)
       reusable = false
 
       begin
@@ -51,7 +54,10 @@ module Sprites
       raise ArgumentError, "block is required" unless block_given?
 
       validate_origin!(uri)
-      connection = checkout
+      read_timeout = validate_optional_timeout!(read_timeout, "read_timeout")
+      open_timeout = validate_optional_timeout!(open_timeout, "open_timeout")
+      write_timeout = validate_optional_timeout!(write_timeout, "write_timeout")
+      connection = checkout(open_timeout: open_timeout)
       response = nil
       result = nil
       reusable = false
@@ -99,30 +105,39 @@ module Sprites
 
     private
 
-    def checkout
+    def checkout(open_timeout: nil)
+      deadline = monotonic_now + (open_timeout.nil? ? @timeout : open_timeout)
+
       loop do
-        create = @mutex.synchronize do
+        create, remaining = @mutex.synchronize do
           reset_after_fork!
           raise Error, "client is closed" if @closed
 
-          if (connection = @available.pop)
+          while (connection = @available.pop)
+            if connection.respond_to?(:started?) && !connection.started?
+              @connections.delete(connection)
+              next
+            end
             return connection
           end
 
+          wait_budget = deadline - monotonic_now
+          raise Net::OpenTimeout, "timed out waiting for an available HTTP connection" if wait_budget <= 0
+
           if @connections.size + @pending < @max_connections
             @pending += 1
-            true
+            [true, wait_budget]
           else
-            @condition.wait(@mutex)
-            false
+            @condition.wait(@mutex, wait_budget)
+            [false, nil]
           end
         end
 
         next unless create
 
         begin
-          connection = @connection_factory.call(@base_uri, @timeout)
-        rescue StandardError
+          connection = dial_connection(remaining)
+        rescue Exception
           @mutex.synchronize do
             @pending -= 1
             @condition.signal
@@ -196,16 +211,45 @@ module Sprites
       true
     end
 
-    def build_connection(uri, timeout)
+    def dial_connection(open_timeout)
+      if @connection_factory
+        @connection_factory.call(@base_uri, open_timeout)
+      else
+        build_connection(@base_uri, open_timeout: open_timeout)
+      end
+    end
+
+    def build_connection(uri, open_timeout: @timeout)
       http = Net::HTTP.new(uri.host, uri.port)
       http.use_ssl = uri.scheme == "https"
-      http.open_timeout = timeout
-      http.read_timeout = timeout
-      http.write_timeout = timeout if http.respond_to?(:write_timeout=)
-      http.keep_alive_timeout = timeout
+      http.open_timeout = open_timeout
+      http.read_timeout = @timeout
+      http.write_timeout = @timeout if http.respond_to?(:write_timeout=)
+      http.keep_alive_timeout = @timeout
       http.max_retries = 0 if http.respond_to?(:max_retries=)
       http.start
+      http.open_timeout = @timeout
       http
+    end
+
+    def monotonic_now
+      Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    end
+
+    def validate_positive_timeout!(value, name)
+      timeout = Float(value)
+      raise ArgumentError, "#{name} must be > 0" unless timeout.positive? && timeout.finite?
+
+      timeout
+    end
+
+    def validate_optional_timeout!(value, name)
+      return nil if value.nil?
+
+      timeout = Float(value)
+      raise ArgumentError, "#{name} must be a non-negative finite number" if timeout.negative? || !timeout.finite?
+
+      timeout
     end
 
     def close_connection(connection)

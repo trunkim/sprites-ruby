@@ -128,4 +128,21 @@ RSpec.describe Sprites::Tasks do
     @client = client
     expect(client.sprite('demo')).to respond_to(:tasks, :task, :hold, :release)
   end
+
+  it 'routes sprite.hold and sprite.release to the sprite name instead of task name' do
+    payload = { name: 'run-1', started_at: '2026-10-30T07:06:04Z', expires_at: '2026-10-30T07:36:04Z' }
+    client, transport = client_for(
+      exec_chunks(stdout: JSON.generate(payload)),
+      exec_chunks(stdout: '')
+    )
+    @client = client
+    sprite = client.sprite('demo')
+
+    task = sprite.hold(name: 'run-1', expire: '30m')
+    expect(task.name).to eq('run-1')
+    expect(transport.requests.last.uri.path).to eq('/v1/sprites/demo/exec')
+
+    expect(sprite.release(name: 'run-1')).to be(true)
+    expect(transport.requests.last.uri.path).to eq('/v1/sprites/demo/exec')
+  end
 end

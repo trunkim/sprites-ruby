@@ -104,4 +104,54 @@ RSpec.describe Sprites::HTTPStreamResponse do
     expect { stream.start }.to raise_error(SocketError, "offline")
     expect(stream).to be_closed
   end
+
+  it "applies independent open_timeout and write_timeout on Net::HTTP" do
+    fake_http = instance_double(
+      Net::HTTP,
+      "use_ssl=": nil,
+      "open_timeout=": nil,
+      "read_timeout=": nil,
+      "write_timeout=": nil,
+      "max_retries=": nil,
+      start: nil,
+      started?: false
+    )
+    allow(Net::HTTP).to receive(:new).and_return(fake_http)
+
+    stream = described_class.new(
+      uri:,
+      request:,
+      timeout: 300,
+      open_timeout: 12,
+      write_timeout: 18
+    )
+    built = stream.send(:build_connection, uri)
+
+    expect(built).to equal(fake_http)
+    expect(fake_http).to have_received(:open_timeout=).with(12.0)
+    expect(fake_http).to have_received(:read_timeout=).with(300.0)
+    expect(fake_http).to have_received(:write_timeout=).with(18.0)
+    expect(fake_http).to have_received(:max_retries=).with(0)
+  ensure
+    stream&.close
+  end
+
+  it "passes client.timeout as open_timeout and write_timeout from Client#stream_request" do
+    captured = nil
+    fake_stream = instance_double(described_class, start: nil, close: nil)
+    allow(fake_stream).to receive(:start).and_return(fake_stream)
+    allow(described_class).to receive(:new) do |**kwargs|
+      captured = kwargs
+      fake_stream
+    end
+
+    client = Sprites::Client.new("token", base_url: "https://api.example.test", timeout: 9)
+    client.send(:http_get_stream, "/v1/sprites")
+
+    expect(captured[:timeout]).to eq(300)
+    expect(captured[:open_timeout]).to eq(9.0)
+    expect(captured[:write_timeout]).to eq(9.0)
+  ensure
+    client&.close
+  end
 end

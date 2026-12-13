@@ -73,6 +73,23 @@ RSpec.describe Sprites::ExitError do
   end
 end
 
+RSpec.describe Sprites::WebSocketHandshakeError do
+  it "inherits from Sprites::Error and preserves status_code" do
+    err = described_class.new(status_code: 503)
+
+    expect(err).to be_a(Sprites::Error)
+    expect(err.status_code).to eq(503)
+    expect(err.message).to eq("WebSocket handshake failed (HTTP 503)")
+  end
+
+  it "handles nil status_code without failing" do
+    err = described_class.new(status_code: nil)
+
+    expect(err.status_code).to be_nil
+    expect(err.message).to eq("WebSocket handshake failed (HTTP unknown)")
+  end
+end
+
 RSpec.describe Sprites do
   describe ".api_error?" do
     it "returns the error for APIError" do

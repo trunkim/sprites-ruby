@@ -135,4 +135,42 @@ RSpec.describe Sprites::ControlPool do
 
     expect { pool.checkout }.to raise_error(Sprites::Error, /pool is closed/)
   end
+
+  it "removes closed connections on checkin so pool.size stays accurate" do
+    pool = described_class.new(client, "demo", max_size: 2)
+    ws = instance_double(Sprites::WebSocketConnection, close: true, write_text: true, read_message: nil)
+    conn = Sprites::ControlConn.new(ws)
+    allow(pool).to receive(:dial).and_return(conn)
+
+    checked_out = pool.checkout
+    expect(pool.size).to eq(1)
+    checked_out.close
+    pool.checkin(checked_out)
+
+    expect(pool.size).to eq(0)
+  end
+
+  it "forwards dial timeout override and Sprite#ensure_control_support uses control_init_timeout" do
+    bounded_client = Sprites::Client.new(
+      "tok",
+      base_url: "http://localhost:8080",
+      timeout: 11,
+      control_init_timeout: 2.5
+    )
+    ws = instance_double(Sprites::WebSocketConnection, connect!: nil, close: nil, read_message: nil)
+    allow(ws).to receive(:connect!).and_return(ws)
+
+    expect(Sprites::WebSocketConnection).to receive(:new)
+      .with(anything, headers: anything, timeout: 11.0)
+      .and_return(ws)
+    conn1 = bounded_client.get_or_create_pool("demo").dial
+    conn1.close
+
+    expect(Sprites::WebSocketConnection).to receive(:new)
+      .with(anything, headers: anything, timeout: 2.5)
+      .and_return(ws)
+    bounded_client.sprite("demo2").ensure_control_support
+  ensure
+    bounded_client&.close
+  end
 end

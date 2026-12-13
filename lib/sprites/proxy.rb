@@ -66,7 +66,7 @@ module Sprites
         "Sprite-Client-Features" => "control"
       )
 
-      WebSocketConnection.new(ws_url, headers: headers, timeout: 30).connect!
+      WebSocketConnection.new(ws_url, headers: headers, timeout: @http_timeout).connect!
     end
 
     def build_proxy_url(sprite_name)

@@ -11,12 +11,15 @@ module Sprites
   class HTTPStreamResponse
     attr_reader :body
 
-    def initialize(uri:, request:, timeout:, on_release: nil, connection_factory: nil)
+    def initialize(uri:, request:, timeout:, open_timeout: nil, write_timeout: nil,
+                   on_release: nil, connection_factory: nil)
       @uri = uri
       @request = request
-      @timeout = timeout
+      @read_timeout = validate_positive_timeout!(timeout, "timeout")
+      @open_timeout = open_timeout.nil? ? @read_timeout : validate_positive_timeout!(open_timeout, "open_timeout")
+      @write_timeout = write_timeout.nil? ? @read_timeout : validate_positive_timeout!(write_timeout, "write_timeout")
       @on_release = on_release
-      @connection_factory = connection_factory || method(:build_connection)
+      @connection_factory = connection_factory
       @ready = Queue.new
       @reader, @writer = IO.pipe
       @body = Body.new(@reader, self)
@@ -135,7 +138,11 @@ module Sprites
     private
 
     def produce
-      http = @connection_factory.call(@uri, @timeout)
+      http = if @connection_factory
+        @connection_factory.call(@uri, @read_timeout)
+      else
+        build_connection(@uri)
+      end
       @mutex.synchronize do
         raise Error, "stream is closed" if @closed
 
@@ -186,15 +193,22 @@ module Sprites
       @on_release
     end
 
-    def build_connection(uri, timeout)
+    def build_connection(uri)
       http = Net::HTTP.new(uri.host, uri.port)
       http.use_ssl = uri.scheme == "https"
-      http.open_timeout = timeout
-      http.read_timeout = timeout
-      http.write_timeout = timeout if http.respond_to?(:write_timeout=)
+      http.open_timeout = @open_timeout
+      http.read_timeout = @read_timeout
+      http.write_timeout = @write_timeout if http.respond_to?(:write_timeout=)
       http.max_retries = 0 if http.respond_to?(:max_retries=)
       http.start
       http
+    end
+
+    def validate_positive_timeout!(value, name)
+      timeout = Float(value)
+      raise ArgumentError, "#{name} must be > 0" unless timeout.positive? && timeout.finite?
+
+      timeout
     end
 
     def close_connection(http)

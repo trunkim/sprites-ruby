@@ -179,4 +179,80 @@ RSpec.describe Sprites::HTTPTransport do
   ensure
     transport&.close
   end
+
+  it "forwards per-request open_timeout to connection creation for request and request_stream" do
+    dial_timeouts = []
+    factory = lambda do |_base_uri, open_timeout|
+      dial_timeouts << open_timeout
+      FakeHTTPConnection.new { response }
+    end
+    transport = described_class.new(base_url:, timeout: 30, connection_factory: factory)
+
+    transport.request(uri, Net::HTTP::Get.new(uri), open_timeout: 2)
+    transport2 = described_class.new(base_url:, timeout: 30, connection_factory: factory)
+    transport2.request_stream(uri, Net::HTTP::Get.new(uri), open_timeout: 4) { |_res| :ok }
+
+    expect(dial_timeouts.size).to eq(2)
+    expect(dial_timeouts[0]).to be_within(0.05).of(2.0)
+    expect(dial_timeouts[1]).to be_within(0.05).of(4.0)
+  ensure
+    transport&.close
+    transport2&.close
+  end
+
+  it "bounds waiting in checkout when pool is saturated and raises Net::OpenTimeout" do
+    started = Queue.new
+    release = Queue.new
+    connection = FakeHTTPConnection.new do
+      started << true
+      release.pop
+      response
+    end
+    transport = described_class.new(base_url:, max_connections: 1, connection_factory: ->(*) { connection })
+    holder = Thread.new { transport.request(uri, Net::HTTP::Get.new(uri)) }
+    started.pop
+
+    expect {
+      transport.request(uri, Net::HTTP::Get.new(uri), open_timeout: 0.05)
+    }.to raise_error(Net::OpenTimeout, /available HTTP connection/)
+  ensure
+    release << true if release
+    holder&.join(1)
+    transport&.close
+  end
+
+  it "discards stale closed idle connections in available pool and dials a fresh one" do
+    stale = FakeHTTPConnection.new { response }
+    fresh = FakeHTTPConnection.new { response }
+    calls = 0
+    factory = lambda do |_base_uri, _open_timeout|
+      calls += 1
+      calls == 1 ? stale : fresh
+    end
+    transport = described_class.new(base_url:, connection_factory: factory)
+    transport.request(uri, Net::HTTP::Get.new(uri))
+    stale.finish
+
+    expect(transport.request(uri, Net::HTTP::Get.new(uri))).to equal(response)
+    expect(calls).to eq(2)
+    expect(transport.connection_count).to eq(1)
+  ensure
+    transport&.close
+  end
+
+  it "rejects negative or non-finite timeouts" do
+    transport = described_class.new(base_url:, connection_factory: ->(*) { raise "must not connect" })
+
+    expect {
+      described_class.new(base_url:, timeout: 0)
+    }.to raise_error(ArgumentError, /timeout/)
+    expect {
+      transport.request(uri, Net::HTTP::Get.new(uri), open_timeout: -1)
+    }.to raise_error(ArgumentError, /open_timeout/)
+    expect {
+      transport.request(uri, Net::HTTP::Get.new(uri), read_timeout: Float::INFINITY)
+    }.to raise_error(ArgumentError, /read_timeout/)
+  ensure
+    transport&.close
+  end
 end

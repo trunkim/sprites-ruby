@@ -21,12 +21,14 @@ module Sprites
                   :detachable, :on_release
     attr_reader :session_id, :capabilities, :operation_error
 
-    def initialize(url:, headers:, name:, args: [], ctx: nil)
+    def initialize(url:, headers:, name:, args: [], ctx: nil, timeout: 30)
       @url = url
       @headers = headers
       @path = name
       @args = [name] + args
       @ctx = ctx
+      @timeout = Float(timeout)
+      raise ArgumentError, "timeout must be > 0" unless @timeout.positive? && @timeout.finite?
       @tty = false
       @is_attach = false
       @attach_session_id = nil
@@ -180,7 +182,7 @@ module Sprites
       notify_start(nil)
       run_io
     rescue => e
-      @operation_error ||= e.is_a?(Error) ? e : Error.new(e.message)
+      @operation_error ||= e.is_a?(Error) ? e : wrap_operation_error(e)
       notify_start(e)
       disconnect rescue nil
       mark_done
@@ -197,9 +199,7 @@ module Sprites
     end
 
     def connect_websocket
-      @conn = WebSocketConnection.new(@url, headers: @headers, timeout: 30).connect!
-    rescue => e
-      raise Error, "failed to connect: #{e.message}"
+      @conn = WebSocketConnection.new(@url, headers: @headers, timeout: @timeout).connect!
     end
 
     # 通过控制连接发送 op.start 操作启动消息
@@ -238,18 +238,23 @@ module Sprites
     # 等待服务端的 session_info 消息（attach 时需要知道 TTY 模式）
     def wait_for_session_info
       Sprites.dbg("sprites: waitForSessionInfo starting", using_control: @using_control)
-      deadline = Time.now + 30
+      deadline = monotonic_now + @timeout
 
       loop do
-        raise Error, "timeout waiting for session_info" if Time.now > deadline
+        remaining = deadline - monotonic_now
+        raise Error, "timeout waiting for session_info" if remaining <= 0
 
         msg = if @using_control && @control_conn
-                @control_conn.read_message(timeout: deadline - Time.now)
+                @control_conn.read_message(timeout: remaining)
               else
                 @conn.read_message
               end
 
-        next unless msg
+        if msg.nil?
+          raise Error, "timeout waiting for session_info" if monotonic_now >= deadline
+
+          raise Error, "connection closed waiting for session_info"
+        end
 
         msg_type, data = msg
 
@@ -518,6 +523,16 @@ module Sprites
 
     def transport_closed?
       @lifecycle_mutex.synchronize { @closed }
+    end
+
+    def wrap_operation_error(error)
+      raise Error, error.message, cause: error
+    rescue Error => wrapped
+      wrapped
+    end
+
+    def monotonic_now
+      Process.clock_gettime(Process::CLOCK_MONOTONIC)
     end
   end
 end

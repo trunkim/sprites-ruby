@@ -223,6 +223,71 @@ RSpec.describe Sprites::WebSocketConnection do
     connection&.close
     server&.close
   end
+
+  it "raises WebSocketHandshakeError on non-101 upgrade response" do
+    client_socket, server_socket = Socket.pair(:UNIX, :STREAM, 0)
+    connection = described_class.new("ws://example.test/v1/sprites/demo/exec", timeout: 1)
+    allow(connection).to receive(:create_socket).and_return(client_socket)
+    server_thread = Thread.new do
+      read_headers(server_socket)
+      server_socket.write("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n")
+    end
+
+    expect { connection.connect! }.to raise_error(Sprites::WebSocketHandshakeError) { |err|
+      expect(err).to be_a(Sprites::Error)
+      expect(err.status_code).to eq(503)
+      expect(err.message).to eq("WebSocket handshake failed (HTTP 503)")
+    }
+  ensure
+    server_thread&.join(1)
+    connection&.close
+    client_socket&.close unless client_socket&.closed?
+    server_socket&.close unless server_socket&.closed?
+  end
+
+  it "normalizes Socket.tcp timeout errors to Net::OpenTimeout with cause preserved" do
+    connection = described_class.new("ws://example.test/v1/sprites/demo/exec", timeout: 0.5)
+    allow(Socket).to receive(:tcp).and_raise(IO::TimeoutError, "Connect timeout")
+
+    error = nil
+    expect { connection.connect! }.to raise_error(Net::OpenTimeout) { |raised| error = raised }
+    expect(error.cause).to be_a(IO::TimeoutError)
+    expect(error.message).to include("Failed to open TCP connection to example.test:80")
+  ensure
+    connection&.close
+  end
+
+  it "closes underlying TCP socket when TLS handshake fails during create_socket" do
+    server = TCPServer.new("127.0.0.1", 0)
+    tcp_socket = TCPSocket.new("127.0.0.1", server.local_address.ip_port)
+    connection = described_class.new("wss://example.test/v1/sprites/demo/exec", timeout: 0.5)
+    allow(Socket).to receive(:tcp).and_return(tcp_socket)
+    allow(connection).to receive(:connect_ssl).and_raise(Net::OpenTimeout, "WebSocket TLS handshake timed out")
+
+    expect { connection.connect! }.to raise_error(Net::OpenTimeout, /TLS handshake timed out/)
+    expect(tcp_socket).to be_closed
+  ensure
+    connection&.close
+    tcp_socket&.close unless tcp_socket&.closed?
+    server&.close unless server&.closed?
+  end
+
+  it "enforces one shared connect deadline across create_socket and perform_handshake" do
+    client_socket, server_socket = Socket.pair(:UNIX, :STREAM, 0)
+    connection = described_class.new("ws://example.test/v1/sprites/demo/exec", timeout: 0.08)
+    allow(connection).to receive(:create_socket) do |deadline:|
+      expect(deadline).to be_a(Float)
+      sleep 0.1
+      client_socket
+    end
+
+    expect { connection.connect! }.to raise_error(Net::OpenTimeout, /WebSocket connection timed out/)
+    expect(server_socket.read_nonblock(16, exception: false)).to be_nil
+  ensure
+    connection&.close
+    client_socket&.close unless client_socket&.closed?
+    server_socket&.close unless server_socket&.closed?
+  end
 end
 
 RSpec.describe Sprites::WsAdapter do

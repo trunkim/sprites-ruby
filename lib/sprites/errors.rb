@@ -23,6 +23,16 @@ module Sprites
     end
   end
 
+  # WebSocket HTTP Upgrade 握手被服务端以非 101 状态拒绝。
+  class WebSocketHandshakeError < Error
+    attr_reader :status_code
+
+    def initialize(status_code:, message: nil)
+      @status_code = status_code.nil? ? nil : Integer(status_code)
+      super(message || "WebSocket handshake failed (HTTP #{@status_code || 'unknown'})")
+    end
+  end
+
   # 命令以非零退出码结束时抛出
   #
   # @example

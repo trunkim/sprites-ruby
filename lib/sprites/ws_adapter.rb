@@ -151,8 +151,9 @@ module Sprites
         raise Error, "WebSocket connection already started" if @socket
       end
 
-      @socket = create_socket
-      perform_handshake
+      deadline = monotonic_now + @timeout
+      @socket = create_socket(deadline: deadline)
+      perform_handshake(deadline: deadline)
       parse_capabilities
       start_keepalive
       self
@@ -218,33 +219,52 @@ module Sprites
     private
 
     # 创建底层 socket（TCP 或 TLS-wrapped）
-    def create_socket
+    def create_socket(deadline: nil)
+      deadline ||= monotonic_now + @timeout
       port = @uri.port || (@uri.scheme == "wss" ? 443 : 80)
-      tcp = Socket.tcp(
-        @uri.host,
-        port,
-        connect_timeout: @timeout,
-        resolv_timeout: @timeout
+      tcp_timeout = remaining_timeout!(
+        deadline,
+        error_class: Net::OpenTimeout,
+        message: "WebSocket connection timed out"
       )
-      tcp.setsockopt(Socket::IPPROTO_TCP, Socket::TCP_NODELAY, 1)
-      tcp.setsockopt(Socket::SOL_SOCKET, Socket::SO_KEEPALIVE, 1)
+      tcp = begin
+        Socket.tcp(@uri.host, port, open_timeout: tcp_timeout)
+      rescue IO::TimeoutError, Errno::ETIMEDOUT => e
+        raise Net::OpenTimeout, "Failed to open TCP connection to #{@uri.host}:#{port} (#{e.message})"
+      end
 
-      if @uri.scheme == "wss"
-        ctx = OpenSSL::SSL::SSLContext.new
-        # set_params 会自动加载系统 CA 证书
-        ctx.set_params(verify_mode: OpenSSL::SSL::VERIFY_PEER)
-        ssl = OpenSSL::SSL::SSLSocket.new(tcp, ctx)
-        ssl.sync_close = true
-        ssl.hostname = @uri.host
-        connect_ssl(ssl)
-        ssl
-      else
-        tcp
+      ssl = nil
+      begin
+        tcp.setsockopt(Socket::IPPROTO_TCP, Socket::TCP_NODELAY, 1)
+        tcp.setsockopt(Socket::SOL_SOCKET, Socket::SO_KEEPALIVE, 1)
+
+        if @uri.scheme == "wss"
+          ctx = OpenSSL::SSL::SSLContext.new
+          # set_params 会自动加载系统 CA 证书
+          ctx.set_params(verify_mode: OpenSSL::SSL::VERIFY_PEER)
+          ssl = OpenSSL::SSL::SSLSocket.new(tcp, ctx)
+          ssl.sync_close = true
+          ssl.hostname = @uri.host
+          connect_ssl(ssl, deadline: deadline)
+          ssl
+        else
+          tcp
+        end
+      rescue Exception
+        close_raw_socket(ssl || tcp)
+        raise
       end
     end
 
     # 执行 HTTP Upgrade 握手
-    def perform_handshake
+    def perform_handshake(deadline: nil)
+      deadline ||= monotonic_now + @timeout
+      remaining_timeout!(
+        deadline,
+        error_class: Net::OpenTimeout,
+        message: "WebSocket connection timed out"
+      )
+
       key = SecureRandom.base64(16)
       path = @uri.request_uri
 
@@ -257,7 +277,6 @@ module Sprites
       @headers.each { |k, v| request += "#{k}: #{v}\r\n" }
       request += "\r\n"
 
-      deadline = monotonic_now + @timeout
       write_all(request, deadline: deadline)
 
       # 读取 HTTP 响应头
@@ -273,7 +292,7 @@ module Sprites
       status_match = lines.shift&.match(/\AHTTP\/\d(?:\.\d)?\s+(\d{3})(?:\s|\z)/)
       status = status_match&.[](1)
       unless status == "101"
-        raise Error, "WebSocket handshake failed (HTTP #{status})"
+        raise WebSocketHandshakeError.new(status_code: status&.to_i)
       end
 
       lines.each do |line|
@@ -436,9 +455,14 @@ module Sprites
       [fin, opcode, length]
     end
 
-    def connect_ssl(ssl)
-      deadline = monotonic_now + @timeout
+    def connect_ssl(ssl, deadline: nil)
+      deadline ||= monotonic_now + @timeout
       loop do
+        remaining_timeout!(
+          deadline,
+          error_class: Net::OpenTimeout,
+          message: "WebSocket TLS handshake timed out"
+        )
         result = ssl.connect_nonblock(exception: false)
         return ssl if result.equal?(ssl)
 
@@ -488,11 +512,25 @@ module Sprites
     end
 
     def wait_for_io(io, direction, deadline:, error_class: Net::ReadTimeout)
-      timeout = deadline && (deadline - monotonic_now)
-      raise error_class, "WebSocket I/O timed out" if timeout && timeout <= 0
+      timeout = remaining_timeout!(deadline, error_class: error_class)
 
       ready = direction == :read ? io.wait_readable(timeout) : io.wait_writable(timeout)
       raise error_class, "WebSocket I/O timed out" unless ready
+    end
+
+    def remaining_timeout!(deadline, error_class:, message: "WebSocket I/O timed out")
+      return nil unless deadline
+
+      timeout = deadline - monotonic_now
+      raise error_class, message if timeout <= 0
+
+      timeout
+    end
+
+    def close_raw_socket(socket)
+      socket&.close unless socket&.closed?
+    rescue IOError, SystemCallError, OpenSSL::SSL::SSLError
+      nil
     end
 
     def mask(payload, key)

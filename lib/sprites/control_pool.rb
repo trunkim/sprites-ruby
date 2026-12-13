@@ -255,11 +255,20 @@ module Sprites
     def checkin(conn)
       return unless conn
 
-      conn.busy = false
-      conn.last_used = Time.now
-      Sprites.dbg("sprites: checkin control conn", sprite: @sprite_name)
-
-      to_close = @mutex.synchronize { take_drain_candidates }
+      to_close = @mutex.synchronize do
+        if @closed
+          @conns.delete(conn)
+          [conn]
+        elsif conn.closed?
+          @conns.delete(conn)
+          []
+        else
+          conn.busy = false
+          conn.last_used = Time.now
+          Sprites.dbg("sprites: checkin control conn", sprite: @sprite_name)
+          take_drain_candidates
+        end
+      end
       close_drained(to_close)
       nil
     end
@@ -280,19 +289,22 @@ module Sprites
 
     # 新建一个控制连接
     # @return [ControlConn]
-    def dial(_ctx = nil)
+    def dial(_ctx = nil, timeout: nil)
       url = build_control_url
 
       headers = ClientSignals.auth_headers(@client.token)
+      dial_timeout = timeout || (@client.respond_to?(:timeout) ? @client.timeout : DIAL_TIMEOUT)
 
-      ws = WebSocketConnection.new(url, headers: headers, timeout: DIAL_TIMEOUT).connect!
+      ws = WebSocketConnection.new(url, headers: headers, timeout: dial_timeout).connect!
       conn = ControlConn.new(ws)
       conn.start_read_loop
 
       Sprites.dbg("sprites: created control conn", sprite: @sprite_name)
       conn
+    rescue Error
+      raise
     rescue => e
-      raise Error, "failed to dial control connection: #{e.message}"
+      raise Error, "failed to dial control connection: #{e.class}: #{e.message}"
     end
 
     # 构建控制端点的 WebSocket URL

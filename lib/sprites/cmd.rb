@@ -145,7 +145,7 @@ module Sprites
       headers = ClientSignals.auth_headers(@sprite.client.token)
 
       cmd_args = @args.length > 1 ? @args[1..] : []
-      @ws_cmd = WsCmd.new(url: ws_url, headers: headers, name: @path, args: cmd_args)
+      @ws_cmd = build_ws_cmd(url: ws_url, headers: headers, args: cmd_args)
 
       if using_control
         @ws_cmd.existing_conn = control_conn.ws
@@ -153,33 +153,19 @@ module Sprites
         @ws_cmd.control_conn = control_conn
       end
 
-      configure_ws_cmd!(@ws_cmd)
-      track_ws_cmd!(@ws_cmd)
-
-      begin
-        @ws_cmd.start
-      rescue => e
-        # path-based attach 返回 404 时，回退到 legacy query parameter 格式
-        if @session_id && !@sprite.use_legacy_exec_endpoint? &&
-           e.message.include?("HTTP 404")
-          release_control_conn!(control_conn)
-          control_conn = nil
-          using_control = false
-
-          @sprite.use_legacy_exec_endpoint = true
-          # attach 回退路径仍要求调用方已显式 set_tty；不在此隐式打开 TTY
-
-          ws_url = build_websocket_url
-          @ws_cmd = WsCmd.new(url: ws_url, headers: headers, name: @path, args: cmd_args)
-          configure_ws_cmd!(@ws_cmd)
-          track_ws_cmd!(@ws_cmd)
-          @ws_cmd.is_attach = true
-          @ws_cmd.start
-          return
-        end
-
+      start_ws_cmd!(@ws_cmd, control_conn: control_conn) do
         release_control_conn!(control_conn)
-        raise Error, "failed to start sprite command: #{e.message}"
+        control_conn = nil
+        using_control = false
+
+        @sprite.use_legacy_exec_endpoint = true
+        # attach 回退路径仍要求调用方已显式 set_tty；不在此隐式打开 TTY
+
+        fallback_url = build_websocket_url
+        @ws_cmd = build_ws_cmd(url: fallback_url, headers: headers, args: cmd_args)
+        @ws_cmd.is_attach = true
+        start_ws_cmd!(@ws_cmd, allow_legacy_fallback: false)
+        return
       end
 
       @control_conn = control_conn if using_control
@@ -460,6 +446,41 @@ module Sprites
       end
 
       Routes.websocket_uri(@sprite.client.base_url, path, params: params).to_s
+    end
+
+    def command_connect_timeout
+      @sprite.client.respond_to?(:timeout) ? @sprite.client.timeout : 30
+    end
+
+    def build_ws_cmd(url:, headers:, args:)
+      ws_cmd = WsCmd.new(
+        url: url,
+        headers: headers,
+        name: @path,
+        args: args,
+        timeout: command_connect_timeout
+      )
+      configure_ws_cmd!(ws_cmd)
+      track_ws_cmd!(ws_cmd)
+      ws_cmd
+    end
+
+    def start_ws_cmd!(ws_cmd, control_conn: nil, allow_legacy_fallback: true)
+      ws_cmd.start
+    rescue WebSocketHandshakeError => e
+      if allow_legacy_fallback && @session_id && !@sprite.use_legacy_exec_endpoint? && e.status_code == 404
+        yield
+        return
+      end
+
+      release_control_conn!(control_conn)
+      raise
+    rescue Error
+      release_control_conn!(control_conn)
+      raise
+    rescue StandardError => e
+      release_control_conn!(control_conn)
+      raise Error, "failed to start sprite command: #{e.class}: #{e.message}"
     end
 
     def configure_ws_cmd!(ws_cmd)

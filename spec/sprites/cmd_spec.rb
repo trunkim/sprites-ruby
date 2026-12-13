@@ -274,6 +274,89 @@ RSpec.describe Sprites::Cmd do
 
       expect(ws.operation_error).to be_a(Sprites::Error)
       expect(ws.operation_error.message).to eq("broken socket")
+      expect(ws.operation_error.cause).to be_a(IOError)
+    end
+
+    it "fails immediately instead of busy-looping when control connection closes before session_info" do
+      ws = Sprites::WsCmd.new(url: "wss://example/exec", headers: {}, name: "bash", timeout: 1)
+      ws.using_control = true
+      control_conn = instance_double(Sprites::ControlConn)
+      expect(control_conn).to receive(:read_message).once.and_return(nil)
+      ws.control_conn = control_conn
+
+      expect { ws.send(:wait_for_session_info) }
+        .to raise_error(Sprites::Error, "connection closed waiting for session_info")
+    end
+  end
+
+  describe "#start error and timeout contracts" do
+    it "forwards client.timeout to WsCmd and WebSocketConnection" do
+      real_client = Sprites::Client.new("token", base_url: "https://example.test", timeout: 7, disable_control: true)
+      ws_conn = instance_double(
+        Sprites::WebSocketConnection,
+        connect!: nil,
+        capabilities: {},
+        write_binary: nil,
+        read_message: [:binary, [Sprites::STREAM_EXIT, 0].pack("CC")],
+        close: nil,
+        closed?: false
+      )
+      allow(ws_conn).to receive(:connect!).and_return(ws_conn)
+      expect(Sprites::WebSocketConnection).to receive(:new)
+        .with(anything, headers: anything, timeout: 7.0)
+        .and_return(ws_conn)
+
+      expect(real_client.sprite("demo").command("true").run).to be_nil
+    ensure
+      real_client&.close
+    end
+
+    it "preserves WebSocketHandshakeError without double-wrapping and falls back on 404 for attach" do
+      real_client = Sprites::Client.new("token", base_url: "https://example.test", disable_control: true)
+      allow(real_client).to receive(:fetch_version)
+      allow(real_client).to receive(:supports_path_attach?).and_return(true)
+
+      failing_conn = instance_double(Sprites::WebSocketConnection, close: nil, closed?: false)
+      allow(failing_conn).to receive(:connect!).and_raise(Sprites::WebSocketHandshakeError.new(status_code: 404))
+      fallback_conn = instance_double(
+        Sprites::WebSocketConnection,
+        capabilities: {},
+        write_binary: nil,
+        read_message: [:binary, [Sprites::STREAM_EXIT, 0].pack("CC")],
+        close: nil,
+        closed?: false
+      )
+      allow(fallback_conn).to receive(:connect!).and_return(fallback_conn)
+      allow(Sprites::WebSocketConnection).to receive(:new).and_return(failing_conn, fallback_conn)
+
+      cmd = real_client.attach_session("demo", "sess-1")
+      expect(cmd.run).to be_nil
+      expect(cmd.instance_variable_get(:@sprite).use_legacy_exec_endpoint?).to be true
+
+      rejected_conn = instance_double(Sprites::WebSocketConnection, close: nil, closed?: false)
+      allow(rejected_conn).to receive(:connect!).and_raise(Sprites::WebSocketHandshakeError.new(status_code: 503))
+      allow(Sprites::WebSocketConnection).to receive(:new).and_return(rejected_conn)
+
+      expect { real_client.sprite("demo").command("true").start }.to raise_error(Sprites::WebSocketHandshakeError) { |err|
+        expect(err.status_code).to eq(503)
+        expect(err.message).to eq("WebSocket handshake failed (HTTP 503)")
+      }
+    ensure
+      real_client&.close
+    end
+
+    it "wraps Net::OpenTimeout once with class name and cause preserved" do
+      real_client = Sprites::Client.new("token", base_url: "https://example.test", timeout: 3, disable_control: true)
+      timeout_conn = instance_double(Sprites::WebSocketConnection, close: nil, closed?: false)
+      allow(timeout_conn).to receive(:connect!).and_raise(Net::OpenTimeout, "execution expired")
+      allow(Sprites::WebSocketConnection).to receive(:new).and_return(timeout_conn)
+
+      error = nil
+      expect { real_client.sprite("demo").command("true").start }.to raise_error(Sprites::Error) { |raised| error = raised }
+      expect(error.message).to eq("failed to start sprite command: Net::OpenTimeout: execution expired")
+      expect(error.cause).to be_a(Net::OpenTimeout)
+    ensure
+      real_client&.close
     end
   end
 
