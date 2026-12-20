@@ -288,6 +288,77 @@ RSpec.describe Sprites::WebSocketConnection do
     client_socket&.close unless client_socket&.closed?
     server_socket&.close unless server_socket&.closed?
   end
+
+  it "wraps non-timeout TLS handshake failures in ConnectionSetupError and closes the TCP socket" do
+    server = TCPServer.new("127.0.0.1", 0)
+    tcp_socket = TCPSocket.new("127.0.0.1", server.local_address.ip_port)
+    connection = described_class.new("wss://example.test/v1/sprites/demo/exec", timeout: 0.5)
+    root = OpenSSL::SSL::SSLError.new("SSL_connect syscall returned=5")
+    allow(Socket).to receive(:tcp).and_return(tcp_socket)
+    allow(connection).to receive(:connect_ssl).and_raise(root)
+
+    error = nil
+    expect { connection.connect! }.to raise_error(Sprites::ConnectionSetupError) { |raised| error = raised }
+    expect(error.phase).to eq(:tls_handshake)
+    expect(error.cause).to equal(root)
+    expect(tcp_socket).to be_closed
+  ensure
+    connection&.close
+    tcp_socket&.close unless tcp_socket&.closed?
+    server&.close unless server&.closed?
+  end
+
+  it "records close code and reason even when echoing the close frame fails with EPIPE" do
+    connection, server = connect_pair
+    allow(connection).to receive(:write_frame).and_raise(Errno::EPIPE, "Broken pipe")
+    server.write(server_frame(0x08, [1001].pack("n") + "going away"))
+
+    expect(connection.read_message).to eq([:close, [1001].pack("n") + "going away"])
+    expect(connection.close_code).to eq(1001)
+    expect(connection.close_reason).to eq("going away")
+    expect(connection).to be_closed
+    expect(connection.closed_locally?).to be false
+  ensure
+    connection&.close
+    server&.close
+  end
+
+  it "records last_error when keepalive pong times out or ping write times out" do
+    connection, server = connect_pair(ping_interval: 0.01, pong_wait: 0.03)
+    reader = Thread.new { connection.read_message }
+    expect(read_client_frame(server).first).to eq(0x09)
+    expect(reader.join(0.3)).to eq(reader)
+    expect(connection.last_error).to be_a(Net::ReadTimeout)
+    expect(connection.last_error.message).to include("keepalive pong timed out")
+    expect(connection).to be_closed
+    server.close
+
+    connection2, server2 = connect_pair(ping_interval: 0.01, pong_wait: 0.5)
+    allow(connection2).to receive(:write_ping).and_raise(Net::WriteTimeout, "ping write timed out")
+    reader2 = Thread.new { connection2.read_message }
+    expect(reader2.join(0.3)).to eq(reader2)
+    expect(connection2.last_error).to be_a(Net::WriteTimeout)
+    expect(connection2).to be_closed
+  ensure
+    connection&.close
+    server&.close unless server&.closed?
+    connection2&.close
+    server2&.close unless server2&.closed?
+  end
+
+  it "closes within bounded time and stops keepalive even when sending the close frame stalls" do
+    connection, server = connect_pair(ping_interval: 1, pong_wait: 1)
+    keepalive = connection.instance_variable_get(:@keepalive_thread)
+    allow(connection).to receive(:write_frame_unlocked).and_raise(Net::WriteTimeout, "close frame timed out")
+
+    expect { connection.close }.not_to raise_error
+    expect(connection).to be_closed
+    expect(connection.closed_locally?).to be true
+    expect(keepalive).not_to be_alive
+  ensure
+    connection&.close
+    server&.close
+  end
 end
 
 RSpec.describe Sprites::WsAdapter do
@@ -299,5 +370,14 @@ RSpec.describe Sprites::WsAdapter do
 
     expect { adapter.write_control(type: "signal", signal: "KILL") }
       .to raise_error(Sprites::Error, "websocket is closed")
+  end
+
+  it "encodes UTF-8 stream payloads as binary without raising Encoding::CompatibilityError" do
+    connection = instance_double(Sprites::WebSocketConnection, write_binary: nil)
+    adapter = described_class.new(connection, false)
+
+    adapter.write_stream(Sprites::STREAM_STDIN, "中文测试".dup.force_encoding(Encoding::UTF_8))
+
+    expect(connection).to have_received(:write_binary).with("\x00".b + "中文测试".b)
   end
 end

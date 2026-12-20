@@ -200,7 +200,18 @@ module Sprites
       http.read_timeout = @read_timeout
       http.write_timeout = @write_timeout if http.respond_to?(:write_timeout=)
       http.max_retries = 0 if http.respond_to?(:max_retries=)
-      http.start
+      begin
+        http.start
+      rescue Net::OpenTimeout
+        close_connection(http)
+        raise
+      rescue OpenSSL::SSL::SSLError, IOError, SystemCallError, SocketError => e
+        close_connection(http)
+        raise ConnectionSetupError.new(
+          "HTTP stream connection setup failed: #{e.class}: #{e.message}",
+          phase: :http_stream_connect
+        ), cause: e
+      end
       http
     end
 

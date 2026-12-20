@@ -199,7 +199,7 @@ module Sprites
         if operation_error
           @wait_err = operation_error
         elsif @exit_code == -1
-          @wait_err = Error.new("connection closed")
+          @wait_err = ConnectionClosedError.new
         elsif @exit_code != 0
           @wait_err = ExitError.new(@exit_code)
         end

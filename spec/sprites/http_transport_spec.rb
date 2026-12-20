@@ -247,11 +247,62 @@ RSpec.describe Sprites::HTTPTransport do
       described_class.new(base_url:, timeout: 0)
     }.to raise_error(ArgumentError, /timeout/)
     expect {
+      described_class.new(base_url:, idle_timeout: 0)
+    }.to raise_error(ArgumentError, /idle_timeout/)
+    expect {
       transport.request(uri, Net::HTTP::Get.new(uri), open_timeout: -1)
     }.to raise_error(ArgumentError, /open_timeout/)
     expect {
       transport.request(uri, Net::HTTP::Get.new(uri), read_timeout: Float::INFINITY)
     }.to raise_error(ArgumentError, /read_timeout/)
+  ensure
+    transport&.close
+  end
+
+  it "evicts idle connections past idle_timeout and dials a fresh one" do
+    first = FakeHTTPConnection.new { response }
+    second = FakeHTTPConnection.new { response }
+    calls = 0
+    factory = lambda do |_base_uri, _open_timeout|
+      calls += 1
+      calls == 1 ? first : second
+    end
+    transport = described_class.new(base_url:, idle_timeout: 0.05, connection_factory: factory)
+
+    transport.request(uri, Net::HTTP::Get.new(uri))
+    sleep 0.08
+    expect(transport.request(uri, Net::HTTP::Get.new(uri))).to equal(response)
+
+    expect(calls).to eq(2)
+    expect(first.finish_count).to eq(1)
+    expect(transport.connection_count).to eq(1)
+  ensure
+    transport&.close
+  end
+
+  it "wraps non-timeout connect errors from Net::HTTP#start in ConnectionSetupError with cause" do
+    root = OpenSSL::SSL::SSLError.new("SSL_connect returned=1 errno=0")
+    fake_http = instance_double(
+      Net::HTTP,
+      "use_ssl=": nil,
+      "open_timeout=": nil,
+      "read_timeout=": nil,
+      "write_timeout=": nil,
+      "keep_alive_timeout=": nil,
+      "max_retries=": nil,
+      started?: false
+    )
+    allow(fake_http).to receive(:start).and_raise(root)
+    allow(Net::HTTP).to receive(:new).and_return(fake_http)
+
+    transport = described_class.new(base_url:, timeout: 5)
+    error = nil
+    expect {
+      transport.request(uri, Net::HTTP::Get.new(uri))
+    }.to raise_error(Sprites::ConnectionSetupError) { |raised| error = raised }
+
+    expect(error.phase).to eq(:http_connect)
+    expect(error.cause).to equal(root)
   ensure
     transport&.close
   end

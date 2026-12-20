@@ -5,6 +5,7 @@ require "uri"
 require "net/http"
 require "openssl"
 require "socket"
+require "timeout"
 require "io/wait"
 require "base64"
 require "digest/sha1"
@@ -63,7 +64,7 @@ module Sprites
       if @pty_mode
         write_raw(data)
       else
-        msg = [stream_id].pack("C") + data
+        msg = [stream_id].pack("C") + data.b
         write_raw(msg)
       end
     end
@@ -104,6 +105,7 @@ module Sprites
     MAX_HANDSHAKE_LINE_BYTES = 8 * 1024
     MAX_HANDSHAKE_BYTES = 64 * 1024
     MAX_FRAME_PAYLOAD_BYTES = 16 * 1024 * 1024
+    WS_CLOSE_WRITE_WAIT = 0.25
     RESERVED_REQUEST_HEADERS = %w[
       host upgrade connection sec-websocket-key sec-websocket-version sec-websocket-accept
     ].freeze
@@ -128,8 +130,11 @@ module Sprites
       raise ArgumentError, "timeout must be > 0" unless @timeout.positive? && @timeout.finite?
       @ping_interval = positive_finite_duration(ping_interval, "ping_interval")
       @pong_wait = positive_finite_duration(pong_wait, "pong_wait")
+      # 严格锁序 DAG：@read_mutex -> @write_mutex -> @io_mutex -> @state_mutex / @keepalive_mutex。
+      # @io_mutex 仅包裹非阻塞 read_nonblock / write_nonblock / close，严禁跨 wait_readable/wait_writable 持有。
       @read_mutex = Mutex.new
       @write_mutex = Mutex.new
+      @io_mutex = Mutex.new
       @state_mutex = Mutex.new
       @keepalive_mutex = Mutex.new
       @keepalive_condition = ConditionVariable.new
@@ -139,6 +144,10 @@ module Sprites
       @pending_ping_at = nil
       @next_ping_at = nil
       @closed = false
+      @closed_locally = false
+      @close_code = nil
+      @close_reason = nil
+      @last_error = nil
       @capabilities = {}
       @response_headers = {}
     end
@@ -195,25 +204,45 @@ module Sprites
       end
     end
 
-    # 优雅关闭：发送 close 帧后关闭 socket
+    # 优雅关闭：以短超时尝试发送 close 帧，随后确保关闭 socket 并回收 keepalive 线程
     def close
+      mark_closed_locally
       @write_mutex.synchronize do
         unless closed?
           begin
-            write_frame_unlocked(0x08, [1000].pack("n")) if @socket && !@socket.closed?
-          rescue IOError, SystemCallError, OpenSSL::SSL::SSLError
+            if @socket && !@socket.closed?
+              write_frame_unlocked(0x08, [1000].pack("n"), write_timeout: WS_CLOSE_WRITE_WAIT)
+            end
+          rescue IOError, SystemCallError, OpenSSL::SSL::SSLError, Timeout::Error, Sprites::Error
             nil
           ensure
             mark_closed
           end
         end
       end
+    ensure
       close_socket
       join_keepalive
     end
 
     def closed?
       @state_mutex.synchronize { @closed }
+    end
+
+    def closed_locally?
+      @state_mutex.synchronize { @closed_locally }
+    end
+
+    def close_code
+      @state_mutex.synchronize { @close_code }
+    end
+
+    def close_reason
+      @state_mutex.synchronize { @close_reason }
+    end
+
+    def last_error
+      @state_mutex.synchronize { @last_error }
     end
 
     private
@@ -231,6 +260,11 @@ module Sprites
         Socket.tcp(@uri.host, port, open_timeout: tcp_timeout)
       rescue IO::TimeoutError, Errno::ETIMEDOUT => e
         raise Net::OpenTimeout, "Failed to open TCP connection to #{@uri.host}:#{port} (#{e.message})"
+      rescue SocketError, SystemCallError, IOError => e
+        raise ConnectionSetupError.new(
+          "Failed to open TCP connection to #{@uri.host}:#{port}: #{e.class}: #{e.message}",
+          phase: :tcp_connect
+        ), cause: e
       end
 
       ssl = nil
@@ -245,7 +279,16 @@ module Sprites
           ssl = OpenSSL::SSL::SSLSocket.new(tcp, ctx)
           ssl.sync_close = true
           ssl.hostname = @uri.host
-          connect_ssl(ssl, deadline: deadline)
+          begin
+            connect_ssl(ssl, deadline: deadline)
+          rescue Net::OpenTimeout
+            raise
+          rescue OpenSSL::SSL::SSLError, IOError, SystemCallError => e
+            raise ConnectionSetupError.new(
+              "WebSocket TLS handshake failed for #{@uri.host}:#{port}: #{e.class}: #{e.message}",
+              phase: :tls_handshake
+            ), cause: e
+          end
           ssl
         else
           tcp
@@ -333,15 +376,15 @@ module Sprites
     end
 
     # 写入一个 WebSocket 帧（客户端帧必须 mask）
-    def write_frame(opcode, payload)
+    def write_frame(opcode, payload, write_timeout: WS_WRITE_WAIT)
       @write_mutex.synchronize do
         return if closed?
 
-        write_frame_unlocked(opcode, payload)
+        write_frame_unlocked(opcode, payload, write_timeout: write_timeout)
       end
     end
 
-    def write_frame_unlocked(opcode, payload)
+    def write_frame_unlocked(opcode, payload, write_timeout: WS_WRITE_WAIT)
       payload = payload.b
       raise Error, "WebSocket frame exceeds #{MAX_FRAME_PAYLOAD_BYTES} bytes" if payload.bytesize > MAX_FRAME_PAYLOAD_BYTES
       raise Error, "WebSocket control frame exceeds 125 bytes" if opcode >= 0x08 && payload.bytesize > 125
@@ -359,7 +402,7 @@ module Sprites
       end
       frame << mask_key
       frame << mask(payload, mask_key)
-      write_all(frame, deadline: monotonic_now + WS_WRITE_WAIT)
+      write_all(frame, deadline: monotonic_now + write_timeout)
     end
 
     # 读取一个完整 WebSocket message，支持 fragmentation，并就地处理 control frames。
@@ -381,8 +424,9 @@ module Sprites
 
           case opcode
           when 0x08
-            validate_received_close_payload!(payload)
-            write_frame(0x08, payload) unless closed?
+            code, reason = parse_received_close_payload!(payload)
+            record_close_frame(code, reason)
+            echo_close_frame(payload) unless closed?
             mark_closed
             close_socket
             return [:close, payload]
@@ -420,10 +464,12 @@ module Sprites
         end
         return [:binary, message]
       end
-    rescue IOError, SystemCallError, OpenSSL::SSL::SSLError
-      mark_closed
+    rescue IOError, SystemCallError, OpenSSL::SSL::SSLError, Timeout::Error => e
+      record_error(e)
+      close_socket
       nil
-    rescue Sprites::Error
+    rescue Sprites::Error => e
+      record_error(e)
       close_socket
       raise
     end
@@ -480,9 +526,15 @@ module Sprites
     def read_exact(length, deadline: nil)
       buffer = String.new(capacity: length, encoding: Encoding::BINARY)
       while buffer.bytesize < length
-        chunk = @socket.read_nonblock(length - buffer.bytesize, exception: false)
+        chunk = @io_mutex.synchronize do
+          raise IOError, "closed stream" if @socket.nil? || @socket.closed?
+
+          @socket.read_nonblock(length - buffer.bytesize, exception: false)
+        end
         case chunk
         when :wait_readable
+          next if socket_has_pending_ssl_bytes?
+
           wait_for_io(@socket, :read, deadline: deadline)
         when :wait_writable
           wait_for_io(@socket, :write, deadline: deadline)
@@ -498,7 +550,11 @@ module Sprites
     def write_all(data, deadline: nil)
       offset = 0
       while offset < data.bytesize
-        written = @socket.write_nonblock(data.byteslice(offset..), exception: false)
+        written = @io_mutex.synchronize do
+          raise IOError, "closed stream" if @socket.nil? || @socket.closed?
+
+          @socket.write_nonblock(data.byteslice(offset..), exception: false)
+        end
         case written
         when :wait_readable
           wait_for_io(@socket, :read, deadline: deadline, error_class: Net::WriteTimeout)
@@ -509,6 +565,12 @@ module Sprites
         end
       end
       offset
+    end
+
+    def socket_has_pending_ssl_bytes?
+      @io_mutex.synchronize do
+        @socket && !@socket.closed? && @socket.respond_to?(:pending) && @socket.pending.to_i.positive?
+      end
     end
 
     def wait_for_io(io, direction, deadline:, error_class: Net::ReadTimeout)
@@ -581,15 +643,28 @@ module Sprites
       [code].pack("n") + reason
     end
 
-    def validate_received_close_payload!(payload)
+    def echo_close_frame(payload)
+      write_frame(0x08, payload, write_timeout: WS_CLOSE_WRITE_WAIT)
+    rescue IOError, SystemCallError, OpenSSL::SSL::SSLError, Timeout::Error, Sprites::Error
+      nil
+    end
+
+    def parse_received_close_payload!(payload)
       raise Error, "invalid WebSocket close payload length" if payload.bytesize == 1
-      return if payload.empty?
+      return [nil, nil] if payload.empty?
 
       code = payload.unpack1("n")
       raise Error, "invalid WebSocket close code #{code}" unless valid_close_code?(code)
 
       reason = payload.byteslice(2..).force_encoding(Encoding::UTF_8)
       raise Error, "WebSocket close reason is not valid UTF-8" unless reason.valid_encoding?
+
+      [code, reason]
+    end
+
+    def validate_received_close_payload!(payload)
+      parse_received_close_payload!(payload)
+      nil
     end
 
     def valid_close_code?(code)
@@ -619,13 +694,15 @@ module Sprites
         break if action == :stop
 
         if action == :timeout
+          record_error(Net::ReadTimeout.new("WebSocket keepalive pong timed out after #{@pong_wait}s"))
           close_socket
           break
         end
 
         write_ping(payload)
       end
-    rescue IOError, SystemCallError, OpenSSL::SSL::SSLError, Sprites::Error
+    rescue IOError, SystemCallError, OpenSSL::SSL::SSLError, Timeout::Error, Sprites::Error => e
+      record_error(e)
       close_socket
     ensure
       @keepalive_mutex.synchronize do
@@ -693,6 +770,25 @@ module Sprites
       duration
     end
 
+    def mark_closed_locally
+      @state_mutex.synchronize { @closed_locally = true }
+    end
+
+    def record_close_frame(code, reason)
+      @state_mutex.synchronize do
+        @close_code = code if @close_code.nil?
+        @close_reason = reason if @close_reason.nil?
+      end
+    end
+
+    def record_error(error)
+      @state_mutex.synchronize do
+        return if @closed_locally
+
+        @last_error ||= error
+      end
+    end
+
     def mark_closed
       changed = @state_mutex.synchronize do
         next false if @closed
@@ -704,7 +800,9 @@ module Sprites
     end
 
     def close_socket
-      @socket&.close unless @socket&.closed?
+      @io_mutex.synchronize do
+        @socket&.close unless @socket&.closed?
+      end
     rescue IOError, SystemCallError, OpenSSL::SSL::SSLError
       nil
     ensure

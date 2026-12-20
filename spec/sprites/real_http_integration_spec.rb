@@ -292,4 +292,204 @@ RSpec.describe "Ruby 4 real HTTP transport integration" do
     acceptor&.join(1)
     accepted&.each { |sock| sock.close unless sock.closed? }
   end
+
+  it "evicts idle keep-alive sockets after peer TCP RST or FIN before sending the next request" do
+    %i[rst fin].each do |mode|
+      server = TCPServer.new("127.0.0.1", 0)
+      port = server.local_address.ip_port
+      handled = 0
+      acceptor = Thread.new do
+        2.times do |idx|
+          sock = server.accept
+          handled += 1
+          while (line = sock.gets) && line != "\r\n"; end
+          sock.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok")
+          sock.flush
+          if idx == 0
+            sleep 0.03
+            sock.setsockopt(Socket::SOL_SOCKET, Socket::SO_LINGER, [1, 0].pack("ii")) if mode == :rst
+          end
+          sock.close
+        end
+      rescue IOError, SystemCallError
+        nil
+      end
+      acceptor.report_on_exception = false
+
+      base_url = "http://127.0.0.1:#{port}"
+      transport = Sprites::HTTPTransport.new(base_url:, timeout: 5)
+      uri = URI("#{base_url}/v1/sprites")
+      expect(transport.request(uri, Net::HTTP::Get.new(uri)).body).to eq("ok")
+      sleep 0.1
+      # Second request must discard the dead idle socket and dial a fresh connection (0 bytes lost).
+      expect(transport.request(uri, Net::HTTP::Put.new(uri)).body).to eq("ok")
+      expect(handled).to eq(2)
+      acceptor.join(2)
+    ensure
+      transport&.close
+      server&.close
+      acceptor&.join(1)
+    end
+  end
+
+  it "raises Sprites::ConnectionSetupError when peer resets during TLS handshake" do
+    server = TCPServer.new("127.0.0.1", 0)
+    port = server.local_address.ip_port
+    acceptor = Thread.new do
+      2.times do
+        sock = server.accept
+        sock.setsockopt(Socket::SOL_SOCKET, Socket::SO_LINGER, [1, 0].pack("ii"))
+        sock.close
+      end
+    rescue IOError, SystemCallError
+      nil
+    end
+    acceptor.report_on_exception = false
+
+    transport = Sprites::HTTPTransport.new(base_url: "https://127.0.0.1:#{port}", timeout: 5)
+    uri = URI("https://127.0.0.1:#{port}/v1/sprites")
+    http_error = nil
+    expect {
+      transport.request(uri, Net::HTTP::Get.new(uri))
+    }.to raise_error(Sprites::ConnectionSetupError) { |raised| http_error = raised }
+    expect(http_error.phase).to eq(:http_connect)
+    expect(http_error.cause).to be_a(Exception)
+
+    ws_conn = Sprites::WebSocketConnection.new("wss://127.0.0.1:#{port}/v1/sprites/demo/exec", timeout: 5)
+    ws_error = nil
+    expect {
+      ws_conn.connect!
+    }.to raise_error(Sprites::ConnectionSetupError) { |raised| ws_error = raised }
+    expect(ws_error.phase).to eq(:tls_handshake)
+    expect(ws_error.cause).to be_a(Exception)
+  ensure
+    ws_conn&.close
+    transport&.close
+    server&.close
+    acceptor&.join(1)
+  end
+
+  it "handles concurrent read, write, ping keepalive, and close on a real TLS 1.3 WebSocket SSLSocket" do
+    key = OpenSSL::PKey::RSA.new(2048)
+    cert = OpenSSL::X509::Certificate.new
+    cert.version = 2
+    cert.serial = 1
+    cert.subject = OpenSSL::X509::Name.parse("/CN=127.0.0.1")
+    cert.issuer = cert.subject
+    cert.public_key = key.public_key
+    cert.not_before = Time.now - 60
+    cert.not_after = Time.now + 3600
+    cert.sign(key, OpenSSL::Digest.new("SHA256"))
+
+    server_ctx = OpenSSL::SSL::SSLContext.new
+    server_ctx.cert = cert
+    server_ctx.key = key
+    server_ctx.min_version = OpenSSL::SSL::TLS1_3_VERSION
+
+    client_ctx = OpenSSL::SSL::SSLContext.new
+    client_ctx.verify_mode = OpenSSL::SSL::VERIFY_NONE
+
+    server = TCPServer.new("127.0.0.1", 0)
+    port = server.local_address.ip_port
+    server_errors = Queue.new
+    server_thread = Thread.new do
+      tcp = server.accept
+      ssl = OpenSSL::SSL::SSLSocket.new(tcp, server_ctx)
+      ssl.sync_close = true
+      ssl.accept
+
+      request = +""
+      request << ssl.readpartial(1024) until request.include?("\r\n\r\n")
+      ws_key = request[/^Sec-WebSocket-Key:\s*(.+)\r$/i, 1]
+      accept = Base64.strict_encode64(Digest::SHA1.digest("#{ws_key}#{Sprites::WebSocketConnection::WEBSOCKET_GUID}"))
+      ssl.write(
+        "HTTP/1.1 101 Switching Protocols\r\n" \
+        "Upgrade: websocket\r\nConnection: Upgrade\r\n" \
+        "Sec-WebSocket-Accept: #{accept}\r\n\r\n"
+      )
+
+      writer = Thread.new do
+        200.times do |idx|
+          payload = "S#{idx}".b
+          ssl.write([0x82, payload.bytesize].pack("CC") + payload)
+        end
+      rescue IOError, SystemCallError, OpenSSL::SSL::SSLError
+        nil
+      end
+
+      received_binaries = 0
+      loop do
+        header = ssl.read(2)
+        break unless header&.bytesize == 2
+
+        first, second = header.unpack("CC")
+        opcode = first & 0x0F
+        len = second & 0x7F
+        len = ssl.read(2).unpack1("n") if len == 126
+        len = ssl.read(8).unpack1("Q>") if len == 127
+        mask = ssl.read(4)
+        payload = len.zero? ? +"".b : ssl.read(len)
+        decoded = payload.bytes.each_with_index.map { |b, i| b ^ mask.getbyte(i & 3) }.pack("C*")
+        case opcode
+        when 0x02
+          received_binaries += 1
+        when 0x09
+          ssl.write([0x8A, decoded.bytesize].pack("CC") + decoded)
+        when 0x08
+          break
+        end
+      end
+      writer.join(2)
+      received_binaries
+    rescue StandardError => e
+      server_errors << e
+      0
+    ensure
+      ssl&.close unless ssl&.closed?
+      tcp&.close unless tcp&.closed?
+    end
+    server_thread.report_on_exception = false
+
+    c_tcp = TCPSocket.new("127.0.0.1", port)
+    c_ssl = OpenSSL::SSL::SSLSocket.new(c_tcp, client_ctx)
+    c_ssl.sync_close = true
+    c_ssl.connect
+
+    ws_conn = Sprites::WebSocketConnection.new(
+      "wss://127.0.0.1:#{port}/v1/sprites/demo/exec",
+      timeout: 5,
+      ping_interval: 0.01,
+      pong_wait: 1.0
+    )
+    allow(ws_conn).to receive(:create_socket).and_return(c_ssl)
+    ws_conn.connect!
+
+    received_from_server = 0
+    reader = Thread.new do
+      while received_from_server < 200
+        msg = ws_conn.read_message
+        break unless msg
+
+        received_from_server += 1 if msg.first == :binary
+      end
+    end
+    writer = Thread.new do
+      200.times { |idx| ws_conn.write_binary("C#{idx}".b) }
+    end
+
+    expect(writer.join(5)).to eq(writer)
+    expect(reader.join(5)).to eq(reader)
+    expect(received_from_server).to eq(200)
+    expect(ws_conn.last_error).to be_nil
+
+    ws_conn.close
+    expect(ws_conn).to be_closed
+    expect(server_thread.join(5)).to eq(server_thread)
+    expect(server_errors).to be_empty
+    expect(server_thread.value).to eq(200)
+  ensure
+    ws_conn&.close
+    server&.close
+    server_thread&.join(1)
+  end
 end

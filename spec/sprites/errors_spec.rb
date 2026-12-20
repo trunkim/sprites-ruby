@@ -90,6 +90,46 @@ RSpec.describe Sprites::WebSocketHandshakeError do
   end
 end
 
+RSpec.describe Sprites::ConnectionSetupError do
+  it "inherits from Sprites::Error and preserves phase and cause" do
+    root = Errno::ECONNRESET.new("Connection reset by peer - SSL_connect")
+    err = begin
+      raise described_class.new("TLS handshake failed", phase: :tls_handshake), cause: root
+    rescue described_class => raised
+      raised
+    end
+
+    expect(err).to be_a(Sprites::Error)
+    expect(err.phase).to eq(:tls_handshake)
+    expect(err.message).to eq("TLS handshake failed")
+    expect(err.cause).to equal(root)
+  end
+
+  it "provides a default message when none is given" do
+    err = described_class.new
+    expect(err.phase).to be_nil
+    expect(err.message).to eq("connection setup failed")
+  end
+end
+
+RSpec.describe Sprites::ConnectionClosedError do
+  it "inherits from Sprites::Error and formats close code, reason, and local flag" do
+    err = described_class.new(close_code: 1001, close_reason: "going away", closed_locally: false)
+    expect(err).to be_a(Sprites::Error)
+    expect(err.close_code).to eq(1001)
+    expect(err.close_reason).to eq("going away")
+    expect(err.closed_locally?).to be false
+    expect(err.message).to eq("connection closed (code 1001: going away)")
+
+    code_only = described_class.new(close_code: 1006, closed_locally: true)
+    expect(code_only.closed_locally?).to be true
+    expect(code_only.message).to eq("connection closed (code 1006)")
+
+    plain = described_class.new
+    expect(plain.message).to eq("connection closed")
+  end
+end
+
 RSpec.describe Sprites do
   describe ".api_error?" do
     it "returns the error for APIError" do

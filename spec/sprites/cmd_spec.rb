@@ -358,6 +358,80 @@ RSpec.describe Sprites::Cmd do
     ensure
       real_client&.close
     end
+
+    it "preserves ConnectionSetupError without double-wrapping and keeps its original cause" do
+      real_client = Sprites::Client.new("token", base_url: "https://example.test", timeout: 3, disable_control: true)
+      root = Errno::ECONNRESET.new("Connection reset by peer - SSL_connect")
+      setup_error = begin
+        raise Sprites::ConnectionSetupError.new("TLS handshake failed", phase: :tls_handshake), cause: root
+      rescue Sprites::ConnectionSetupError => raised
+        raised
+      end
+      failing_conn = instance_double(Sprites::WebSocketConnection, close: nil, closed?: false)
+      allow(failing_conn).to receive(:connect!).and_raise(setup_error)
+      allow(Sprites::WebSocketConnection).to receive(:new).and_return(failing_conn)
+
+      error = nil
+      expect { real_client.sprite("demo").command("true").start }.to raise_error(Sprites::ConnectionSetupError) { |raised| error = raised }
+      expect(error).to equal(setup_error)
+      expect(error.phase).to eq(:tls_handshake)
+      expect(error.cause).to equal(root)
+    ensure
+      real_client&.close
+    end
+  end
+
+  describe "WsCmd structured close and stdin error propagation" do
+    it "surfaces ConnectionClosedError with close code, reason, and cause from WebSocketConnection" do
+      ws = Sprites::WsCmd.new(url: "wss://example/exec", headers: {}, name: "true")
+      root = Net::ReadTimeout.new("WebSocket keepalive pong timed out after 45s")
+      conn = Sprites::WebSocketConnection.new("wss://example.test/v1/sprites/demo/exec", timeout: 1)
+      allow(conn).to receive(:capabilities).and_return({})
+      allow(conn).to receive(:read_message).and_return([:close, [1001].pack("n") + "going away"])
+      allow(conn).to receive(:close_code).and_return(1001)
+      allow(conn).to receive(:close_reason).and_return("going away")
+      allow(conn).to receive(:last_error).and_return(root)
+      allow(conn).to receive(:closed_locally?).and_return(false)
+      allow(conn).to receive(:write_binary)
+      allow(conn).to receive(:close)
+      allow(ws).to receive(:connect_websocket) { ws.instance_variable_set(:@conn, conn) }
+
+      ws.start
+      ws.wait
+
+      err = ws.operation_error
+      expect(err).to be_a(Sprites::ConnectionClosedError)
+      expect(err.close_code).to eq(1001)
+      expect(err.close_reason).to eq("going away")
+      expect(err.closed_locally?).to be false
+      expect(err.cause).to equal(root)
+      expect(err.message).to eq("connection closed (code 1001: going away)")
+    end
+
+    it "propagates stdin writer transport failures immediately and wakes the reader thread" do
+      ws = Sprites::WsCmd.new(url: "wss://example/exec", headers: {}, name: "sh", args: ["-s"])
+      ws.stdin = StringIO.new("echo hello\n")
+      disconnected = Queue.new
+      root = Errno::EPIPE.new("Broken pipe")
+      conn = Sprites::WebSocketConnection.new("wss://example.test/v1/sprites/demo/exec", timeout: 1)
+      allow(conn).to receive(:capabilities).and_return({})
+      allow(conn).to receive(:write_binary).and_raise(root)
+      allow(conn).to receive(:close) { disconnected << true }
+      allow(conn).to receive(:read_message) { disconnected.pop; nil }
+      allow(conn).to receive(:closed_locally?).and_return(false)
+      allow(conn).to receive(:close_code).and_return(nil)
+      allow(conn).to receive(:close_reason).and_return(nil)
+      allow(conn).to receive(:last_error).and_return(nil)
+      allow(ws).to receive(:connect_websocket) { ws.instance_variable_set(:@conn, conn) }
+
+      ws.start
+      Timeout.timeout(1) { ws.wait }
+
+      err = ws.operation_error
+      expect(err).to be_a(Sprites::ConnectionClosedError)
+      expect(err.message).to include("stdin write failed")
+      expect(err.cause).to equal(root)
+    end
   end
 
   describe "parallel direct command isolation" do

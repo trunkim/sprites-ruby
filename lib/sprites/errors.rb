@@ -33,6 +33,47 @@ module Sprites
     end
   end
 
+  # DNS/TCP/TLS 建连阶段失败：尚未发出任何 HTTP 请求或 WebSocket Upgrade 字节，
+  # 调用方可据此确信远端未受理本次操作，并保留原始底层异常作为 cause。
+  class ConnectionSetupError < Error
+    attr_reader :phase
+
+    def initialize(message = nil, phase: nil)
+      @phase = phase&.to_sym
+      super(message || "connection setup failed")
+    end
+  end
+
+  # WebSocket 连接在收到远端进程退出终态前关闭。
+  # 保留 RFC 6455 close code/reason、是否由本地主动关闭，以及底层 socket/TLS/keepalive cause。
+  class ConnectionClosedError < Error
+    attr_reader :close_code, :close_reason, :closed_locally
+
+    def initialize(message = nil, close_code: nil, close_reason: nil, closed_locally: false)
+      @close_code = close_code.nil? ? nil : Integer(close_code)
+      @close_reason = close_reason.nil? ? nil : close_reason.to_s
+      @closed_locally = closed_locally == true
+      super(message || default_message)
+    end
+
+    def closed_locally? = @closed_locally
+
+    private
+
+    def default_message
+      has_reason = !@close_reason.nil? && !@close_reason.empty?
+      if @close_code && has_reason
+        "connection closed (code #{@close_code}: #{@close_reason})"
+      elsif @close_code
+        "connection closed (code #{@close_code})"
+      elsif has_reason
+        "connection closed (#{@close_reason})"
+      else
+        "connection closed"
+      end
+    end
+  end
+
   # 命令以非零退出码结束时抛出
   #
   # @example

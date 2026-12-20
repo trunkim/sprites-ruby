@@ -10,19 +10,27 @@ module Sprites
   # 同时避免为每个请求重新握手。SDK 不创建 thread、Fiber 或 scheduler。
   class HTTPTransport
     DEFAULT_MAX_CONNECTIONS = 8
+    DEFAULT_IDLE_TIMEOUT = 15.0
 
-    attr_reader :max_connections
+    attr_reader :max_connections, :idle_timeout
 
-    def initialize(base_url:, max_connections: DEFAULT_MAX_CONNECTIONS, timeout: 30, connection_factory: nil)
+    def initialize(base_url:, max_connections: DEFAULT_MAX_CONNECTIONS, timeout: 30,
+                   idle_timeout: nil, connection_factory: nil)
       @base_uri = URI(base_url)
       @max_connections = Integer(max_connections)
       raise ArgumentError, "max_connections must be >= 1" if @max_connections < 1
 
       @timeout = validate_positive_timeout!(timeout, "timeout")
+      @idle_timeout = if idle_timeout.nil?
+        [@timeout, DEFAULT_IDLE_TIMEOUT].min
+      else
+        validate_positive_timeout!(idle_timeout, "idle_timeout")
+      end
       @connection_factory = connection_factory
       @mutex = Mutex.new
       @available = []
       @connections = {}.compare_by_identity
+      @checked_in_at = {}.compare_by_identity
       @pending = 0
       @condition = ConditionVariable.new
       @closed = false
@@ -90,6 +98,7 @@ module Sprites
         @closed = true
         snapshot = @connections.keys
         @connections.clear
+        @checked_in_at.clear
         @available.clear
         @condition.broadcast
         snapshot
@@ -109,29 +118,42 @@ module Sprites
       deadline = monotonic_now + (open_timeout.nil? ? @timeout : open_timeout)
 
       loop do
+        stale_connections = []
+        selected = nil
         create, remaining = @mutex.synchronize do
           reset_after_fork!
           raise Error, "client is closed" if @closed
 
+          now = monotonic_now
           while (connection = @available.pop)
-            if connection.respond_to?(:started?) && !connection.started?
+            checked_in_at = @checked_in_at.delete(connection)
+            if stale_connection?(connection, now:, checked_in_at:)
               @connections.delete(connection)
+              stale_connections << connection
               next
             end
-            return connection
+            selected = connection
+            break
           end
 
-          wait_budget = deadline - monotonic_now
-          raise Net::OpenTimeout, "timed out waiting for an available HTTP connection" if wait_budget <= 0
-
-          if @connections.size + @pending < @max_connections
-            @pending += 1
-            [true, wait_budget]
-          else
-            @condition.wait(@mutex, wait_budget)
+          if selected
             [false, nil]
+          else
+            wait_budget = deadline - monotonic_now
+            raise Net::OpenTimeout, "timed out waiting for an available HTTP connection" if wait_budget <= 0
+
+            if @connections.size + @pending < @max_connections
+              @pending += 1
+              [true, wait_budget]
+            else
+              @condition.wait(@mutex, wait_budget)
+              [false, nil]
+            end
           end
         end
+
+        stale_connections.each { |conn| close_connection(conn) }
+        return selected if selected
 
         next unless create
 
@@ -166,6 +188,7 @@ module Sprites
         if @closed || !@connections.key?(connection)
           true
         else
+          @checked_in_at[connection] = monotonic_now
           @available << connection
           @condition.signal
           false
@@ -176,6 +199,7 @@ module Sprites
 
     def discard(connection)
       removed = @mutex.synchronize do
+        @checked_in_at.delete(connection)
         deleted = @connections.delete(connection)
         @available.delete(connection)
         @condition.signal if deleted
@@ -225,11 +249,50 @@ module Sprites
       http.open_timeout = open_timeout
       http.read_timeout = @timeout
       http.write_timeout = @timeout if http.respond_to?(:write_timeout=)
-      http.keep_alive_timeout = @timeout
+      # 严格大于 @idle_timeout，确保由 HTTPTransport#checkout 主动淘汰空闲连接，
+      # 而不是落入 Net::HTTP#begin_transport 在 request() 内部静默重拨。
+      http.keep_alive_timeout = [@timeout, @idle_timeout + 5].max
       http.max_retries = 0 if http.respond_to?(:max_retries=)
-      http.start
+      begin
+        http.start
+      rescue Net::OpenTimeout
+        close_connection(http)
+        raise
+      rescue OpenSSL::SSL::SSLError, IOError, SystemCallError, SocketError => e
+        close_connection(http)
+        raise ConnectionSetupError.new(
+          "HTTP connection setup failed: #{e.class}: #{e.message}",
+          phase: :http_connect
+        ), cause: e
+      end
       http.open_timeout = @timeout
       http
+    end
+
+    def stale_connection?(connection, now:, checked_in_at:)
+      return true if connection.respond_to?(:started?) && !connection.started?
+      return true if checked_in_at && (now - checked_in_at) >= @idle_timeout
+
+      socket_unhealthy_while_idle?(connection)
+    end
+
+    def socket_unhealthy_while_idle?(connection)
+      return false unless connection.is_a?(Net::HTTP)
+
+      buffered = connection.instance_variable_get(:@socket)
+      return false unless defined?(Net::BufferedIO) && buffered.is_a?(Net::BufferedIO)
+      return true if buffered.respond_to?(:closed?) && buffered.closed?
+
+      io = buffered.respond_to?(:io) ? buffered.io : buffered
+      return true if io.nil? || (io.respond_to?(:closed?) && io.closed?)
+      return true if io.respond_to?(:pending) && io.pending.to_i.positive?
+
+      raw_io = io.respond_to?(:to_io) ? io.to_io : io
+      return true if raw_io.closed?
+
+      !raw_io.wait_readable(0).nil?
+    rescue IOError, SystemCallError, OpenSSL::SSL::SSLError
+      true
     end
 
     def monotonic_now
@@ -275,6 +338,7 @@ module Sprites
       stale = @connections.keys
       @available.clear
       @connections.clear
+      @checked_in_at.clear
       @pending = 0
       @pid = Process.pid
       stale.each { |connection| close_connection(connection) }

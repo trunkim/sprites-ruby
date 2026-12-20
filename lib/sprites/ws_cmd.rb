@@ -19,7 +19,7 @@ module Sprites
                   :tty, :is_attach, :attach_session_id, :max_run_after_disconnect,
                   :text_message_handler, :existing_conn, :using_control, :control_conn,
                   :detachable, :on_release
-    attr_reader :session_id, :capabilities, :operation_error
+    attr_reader :session_id, :capabilities
 
     def initialize(url:, headers:, name:, args: [], ctx: nil, timeout: 30)
       @url = url
@@ -54,6 +54,7 @@ module Sprites
       @session_id = nil
       @capabilities = {}
       @operation_error = nil
+      @received_close_payload = nil
       @on_release = nil
       @env = nil
       @dir = nil
@@ -106,6 +107,14 @@ module Sprites
     # 检查服务端是否具备某能力（从 X-Sprite-Capabilities 头解析）
     def has_capability?(cap)
       @capabilities[cap] || false
+    end
+
+    def operation_error
+      @done_mutex.synchronize { @operation_error }
+    end
+
+    def received_exit?
+      @done_mutex.synchronize { @received_exit }
     end
 
     def done?
@@ -182,7 +191,7 @@ module Sprites
       notify_start(nil)
       run_io
     rescue => e
-      @operation_error ||= e.is_a?(Error) ? e : wrap_operation_error(e)
+      record_operation_error(e.is_a?(Error) ? e : wrap_operation_error(e))
       notify_start(e)
       disconnect rescue nil
       mark_done
@@ -275,6 +284,7 @@ module Sprites
     # ── I/O 循环 ──
 
     def run_io
+      io_exception = nil
       start_stdin_writer
 
       if @tty
@@ -282,9 +292,16 @@ module Sprites
       else
         run_stream_io
       end
+    rescue StandardError => e
+      io_exception = e
+      raise
     ensure
+      diagnostics = snapshot_close_diagnostics
       close_adapter
       stop_stdin_writer
+      if io_exception.nil? && !received_exit? && operation_error.nil?
+        record_operation_error(build_connection_closed_error(**diagnostics))
+      end
       mark_done
     end
 
@@ -297,9 +314,9 @@ module Sprites
           # PTY 模式：直接转发原始字节
           buf = String.new(capacity: 32768)
           loop do
-            break if @adapter.closed?
+            break if @adapter.closed? || received_exit?
 
-            n = @stdin.read(32768, buf) rescue nil
+            n = read_stdin_chunk(buf)
             break unless n && !n.empty?
 
             @adapter.write(buf.dup)
@@ -308,31 +325,46 @@ module Sprites
           # 控制连接非 PTY：发送原始字节，结束时发 EOF 标记
           buf = String.new(capacity: 32768)
           loop do
-            break if @adapter.closed?
+            break if @adapter.closed? || received_exit?
 
-            n = @stdin.read(32768, buf) rescue nil
+            n = read_stdin_chunk(buf)
             break unless n && !n.empty?
 
             @adapter.write_raw(buf.dup)
           end
-          @adapter.write_raw([STREAM_STDIN_EOF].pack("C"))
+          @adapter.write_raw([STREAM_STDIN_EOF].pack("C")) unless @adapter.closed? || received_exit?
         else
           # 直接连接非 PTY：使用流 ID 前缀协议
           buf = String.new(capacity: 32768)
           loop do
-            break if @adapter.closed?
+            break if @adapter.closed? || received_exit?
 
-            n = @stdin.read(32768, buf) rescue nil
+            n = read_stdin_chunk(buf)
             break unless n && !n.empty?
 
             @adapter.write_stream(STREAM_STDIN, buf.dup)
           end
-          @adapter.write_stream(STREAM_STDIN_EOF, "")
+          @adapter.write_stream(STREAM_STDIN_EOF, "") unless @adapter.closed? || received_exit?
         end
       rescue => e
         Sprites.dbg("sprites: stdin writer error", error: e.message)
+        if !received_exit? && !transport_closed? && !@adapter&.closed? && !conn_closed_locally?
+          record_operation_error(
+            build_connection_closed_error(
+              cause: e,
+              message: "connection closed (stdin write failed: #{e.class}: #{e.message})"
+            )
+          )
+          disconnect rescue nil
+        end
       end
       @stdin_thread.report_on_exception = false
+    end
+
+    def read_stdin_chunk(buf)
+      @stdin.read(32768, buf)
+    rescue IOError, SystemCallError
+      nil
     end
 
     # PTY 模式 I/O 循环：二进制帧直接写 stdout
@@ -361,8 +393,7 @@ module Sprites
               @session_id = parsed["session_id"] if parsed["session_id"]
             when "exit"
               @text_message_handler&.call(data)
-              @received_exit = true
-              @exit_code = parsed["exit_code"] || 0
+              mark_received_exit(parsed["exit_code"] || 0)
               next if @using_control
 
               close_adapter
@@ -372,7 +403,7 @@ module Sprites
 
           @text_message_handler&.call(data)
         when :close
-          close_adapter
+          @received_close_payload = data
           @exit_code ||= 0
           return
         end
@@ -411,8 +442,7 @@ module Sprites
               @session_id = parsed["session_id"] if parsed["session_id"]
             when "exit"
               @text_message_handler&.call(data)
-              @received_exit = true
-              @exit_code = parsed["exit_code"] || 0
+              mark_received_exit(parsed["exit_code"] || 0)
               next if @using_control
 
               close_adapter
@@ -433,15 +463,14 @@ module Sprites
           when STREAM_STDERR
             err_out.write(payload)
           when STREAM_EXIT
-            @received_exit = true
-            @exit_code = payload.empty? ? 0 : payload.getbyte(0)
+            mark_received_exit(payload.empty? ? 0 : payload.getbyte(0))
             next if @using_control
 
             close_adapter
             return
           end
         when :close
-          close_adapter
+          @received_close_payload = data
           return
         end
       end
@@ -456,14 +485,13 @@ module Sprites
       case message["type"]
       when "op.complete"
         args = message["args"].is_a?(Hash) ? message["args"] : {}
-        unless @received_exit
-          @received_exit = true
-          @exit_code = args["exitCode"] || args["exit_code"] || 0
-        end
+        mark_received_exit(args["exitCode"] || args["exit_code"] || 0) unless received_exit?
         true
       when "op.error"
         args = message["args"].is_a?(Hash) ? message["args"] : {}
-        @operation_error = Error.new(args["error"].to_s.empty? ? "control operation failed" : args["error"])
+        record_operation_error(
+          Error.new(args["error"].to_s.empty? ? "control operation failed" : args["error"])
+        )
         true
       else
         false
@@ -486,6 +514,75 @@ module Sprites
       else
         @conn.read_message
       end
+    end
+
+    def mark_received_exit(code)
+      @done_mutex.synchronize do
+        @received_exit = true
+        @exit_code = code
+      end
+    end
+
+    def record_operation_error(error)
+      @done_mutex.synchronize { @operation_error ||= error }
+    end
+
+    def conn_closed_locally?
+      @conn.is_a?(WebSocketConnection) && @conn.closed_locally?
+    end
+
+    def snapshot_close_diagnostics
+      code = nil
+      reason = nil
+      last_error = nil
+      closed_locally = false
+
+      if @conn.is_a?(WebSocketConnection)
+        code = @conn.close_code
+        reason = @conn.close_reason
+        last_error = @conn.last_error
+        closed_locally = @conn.closed_locally?
+      end
+
+      if code.nil? && reason.nil? && @received_close_payload
+        code, reason = parse_close_payload(@received_close_payload)
+      end
+
+      {
+        close_code: code,
+        close_reason: reason,
+        cause: last_error,
+        closed_locally: closed_locally
+      }
+    end
+
+    def parse_close_payload(payload)
+      bytes = payload.to_s.b
+      return [nil, nil] if bytes.bytesize < 2
+
+      code = bytes.unpack1("n")
+      reason = bytes.byteslice(2..)&.force_encoding(Encoding::UTF_8)
+      reason = nil if reason && !reason.valid_encoding?
+      [code, reason]
+    end
+
+    def build_connection_closed_error(close_code: nil, close_reason: nil, cause: nil, closed_locally: false, message: nil)
+      msg = message
+      if msg.nil? && cause && close_code.nil? && (close_reason.nil? || close_reason.empty?)
+        msg = "connection closed (#{cause.class}: #{cause.message})"
+      end
+
+      error = ConnectionClosedError.new(
+        msg,
+        close_code: close_code,
+        close_reason: close_reason,
+        closed_locally: closed_locally
+      )
+      return error unless cause
+
+      raise error, cause: cause
+    rescue ConnectionClosedError => wrapped
+      wrapped
     end
 
     def mark_done
